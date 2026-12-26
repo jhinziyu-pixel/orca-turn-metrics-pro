@@ -1,0 +1,94 @@
+{
+  "manifestVersion": 2,
+  "id": "turn-metrics-pro",
+  "name": "Turn Metrics Pro · 额度归因与项目看板",
+  "version": "2.0.0",
+  "execution": "trusted-worker",
+  "license": "MIT",
+  "description": "High-clarity local read-only dashboard for per-project net token spend, exposed model chips, 5h quota attribution across accounts, zero-flicker net-zoom trends, and active session cache health. 独立只读用量看板：极光净消耗 Hero、项目占比与外露模型微芯片、多账号 5 小时额度时间窗归因（精确/并发估算诚实标注）、全量/净消耗放大趋势图、当前会话双口径与自动聚焦跟随、一键直达对话。",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "metrics-pro",
+        "text": "看板 • -- • 缓存--%",
+        "icon": "bar-chart-3",
+        "tone": "neutral",
+        "tooltip": "额度与项目看板 — 项目消费占比与 5h 额度归因（点击展开面板）",
+        "command": "turn-metrics-pro.openPanel"
+      }
+    ],
+    "panels": [
+      {
+        "id": "turn-metrics-pro",
+        "title": "额度与项目看板",
+        "icon": "bar-chart-3",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "turn-metrics-pro.openPanel",
+        "title": "Turn Metrics Pro: Open Panel / 打开额度与项目看板"
+      },
+      {
+        "id": "turn-metrics-pro.refresh",
+        "title": "Turn Metrics Pro: Refresh Now / 立即刷新统计"
+      }
+    ],
+    "settings": [
+      {
+        "key": "panelTheme",
+        "title": "Panel Theme / 面板配色主题",
+        "description": "auto (follow Orca/OS theme), light, or dark.",
+        "type": "string",
+        "enum": [
+          "auto",
+          "light",
+          "dark"
+        ],
+        "default": "auto"
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "Refresh Interval (Seconds) / 后台刷新间隔（秒）",
+        "description": "Local read-only refresh interval in seconds (min 5s, default 15s).",
+        "type": "number",
+        "default": 15
+      },
+      {
+        "key": "dataRootOverride",
+        "title": "Orca Data Root Override / 数据目录覆盖（可选）",
+        "description": "Leave empty to auto-detect Orca data directory across Windows/macOS/Linux (or set ORCA_DATA_DIR).",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "projectAliases",
+        "title": "Custom Project Aliases (JSON) / 自定义项目目录别名（可选）",
+        "description": "Optional JSON map of path prefix to display name, e.g. {\"/workspace/my-app\":\"My App\"}. Leave empty to use Orca workspace display names automatically.",
+        "type": "string",
+        "default": "{}"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    }
+  ]
+}
