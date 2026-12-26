@@ -14,12 +14,14 @@
 
   const state = {
     distTab: 'projects', // projects | models
-    range: 'today', // today | 7d | 30d
-    trendRange: '7d', // 7d | 30d
+    modelSortMode: 'tokens', // tokens | cost
+    range: 'today', // today | 7d | 30d | all
+    trendRange: '7d', // 7d | 30d | all
     trendNetMode: true, // 默认净消耗放大
     theme: 'auto',
     highlightedProject: null,
     projectsExpanded: false,
+    privacyHideAccounts: false,
     selectedSessionKey: null,
     followFocused: true,
     activeProjectId: null,
@@ -33,7 +35,8 @@
     offline: false,
     error: null,
     data: null,
-    refreshTimer: null
+    refreshTimer: null,
+    ttlTimer: null
   }
 
   function el(tag, className, text) {
@@ -465,10 +468,9 @@
     append(mainVal, el('strong', '', heroFmt.num), heroFmt.unit ? el('span', 'hero-unit', heroFmt.unit) : null)
 
     const costMini = el('div', 'hero-cost tabular')
-    costMini.append(document.createTextNode(`实付估值 ${fmtUsd(kpi.actualUsd)}`))
+    costMini.append(document.createTextNode('API 估值'))
     costMini.append(el('br'))
-    costMini.append(document.createTextNode('缓存已省 '))
-    costMini.append(el('b', '', fmtUsd(kpi.savedUsd)))
+    costMini.append(el('b', '', fmtUsd(kpi.actualUsd)))
     append(numRow, mainVal, costMini)
     hero.append(numRow)
 
@@ -509,7 +511,8 @@
     for (const r of [
       { key: 'today', label: '今日' },
       { key: '7d', label: '7天' },
-      { key: '30d', label: '30天' }
+      { key: '30d', label: '30天' },
+      { key: 'all', label: '全部' }
     ]) {
       const btn = el('button', '', r.label)
       btn.type = 'button'
@@ -517,6 +520,10 @@
       btn.addEventListener('click', () => {
         if (state.range === r.key) return
         state.range = r.key
+        if (r.key === 'all' || r.key === '30d' || r.key === '7d') {
+          state.trendRange = r.key
+          state.hoveredTrendIdx = -1
+        }
         if (state.activeProjectId) {
           void openProjectDetail(state.activeProjectId)
         }
@@ -629,23 +636,84 @@
         card.append(pad)
         return card
       }
-      const mTotal = Math.max(1, models.reduce((s, m) => s + (m.netTokens || m.tokens), 0))
-      const segs = models.slice(0, 6).map((m, idx) => ({
-        value: m.netTokens || m.tokens,
-        svgClass: svgColorClass(idx),
-        title: `${m.model} · ${fmtPct(m.sharePct)}`
-      }))
+
+      const sortBar = el('div', 'model-sort-bar')
+      const isCostMode = state.modelSortMode === 'cost'
+      sortBar.append(
+        el('span', 'muted-xs', isCostMode ? '按 API 估值倒序（含缓存折扣）' : '按净消耗 Token 倒序')
+      )
+      const sortSeg = el('div', 'seg')
+      for (const sm of [
+        { key: 'tokens', label: '按用量' },
+        { key: 'cost', label: '按价格' }
+      ]) {
+        const sBtn = el('button', '', sm.label)
+        sBtn.type = 'button'
+        sBtn.setAttribute('aria-pressed', String(state.modelSortMode === sm.key))
+        sBtn.addEventListener('click', () => {
+          if (state.modelSortMode === sm.key) return
+          state.modelSortMode = sm.key
+          render()
+        })
+        sortSeg.append(sBtn)
+      }
+      sortBar.append(sortSeg)
+      pad.append(sortBar)
+
+      const sortedModels = [...models].sort((a, b) => {
+        if (isCostMode) {
+          const ca = Number(a.costUsd ?? a.actualUsd) || 0
+          const cb = Number(b.costUsd ?? b.actualUsd) || 0
+          return cb - ca
+        }
+        return (Number(b.netTokens || b.tokens) || 0) - (Number(a.netTokens || a.tokens) || 0)
+      })
+
+      const mTotal = isCostMode
+        ? Math.max(0.0001, sortedModels.reduce((s, m) => s + (Number(m.costUsd ?? m.actualUsd) || 0), 0))
+        : Math.max(1, sortedModels.reduce((s, m) => s + (m.netTokens || m.tokens), 0))
+      const segs = sortedModels.slice(0, 6).map((m, idx) => {
+        const costVal = Number(m.costUsd ?? m.actualUsd) || 0
+        const costPct = Number(m.costSharePct) || 0
+        const tokVal = m.netTokens || m.tokens
+        return {
+          value: isCostMode ? costVal : tokVal,
+          svgClass: svgColorClass(idx),
+          title: isCostMode
+            ? `${m.model} · ${fmtUsd(costVal)} (${fmtPct(costPct)})`
+            : `${m.model} · ${fmtPct(m.sharePct)}`
+        }
+      })
       pad.append(createSvgRail(segs, { height: 11, className: 'rail-svg hero-rail', total: mTotal }))
 
       const mList = el('div', 'model-list')
-      models.forEach((m, idx) => {
+      sortedModels.forEach((m, idx) => {
+        const costVal = Number(m.costUsd ?? m.actualUsd) || 0
+        const costPct = Number(m.costSharePct) || 0
+        const tokVal = m.netTokens || m.tokens
         const mr = el('div', `model-row ${colorIdxClass(idx)}`)
         const line = el('div', 'between')
         const lbl = el('span', 'flex-row')
         append(lbl, el('i', 'dot'), el('span', '', m.label), el('span', 'muted-xs', m.model !== m.label ? m.model : ''))
-        append(line, lbl, el('b', 'row-num tabular', `${fmtTokens(m.netTokens || m.tokens)} · ${fmtPct(m.sharePct)}`))
+
+        const valStack = el('div', 'model-val-stack tabular')
+        if (isCostMode) {
+          valStack.append(el('b', 'row-num', `${fmtUsd(costVal)} · ${fmtPct(costPct)}`))
+          valStack.append(el('span', 'model-sub-meta', `${fmtTokens(tokVal)} · ${fmtPct(m.sharePct)}`))
+        } else {
+          valStack.append(el('b', 'row-num', `${fmtTokens(tokVal)} · ${fmtPct(m.sharePct)}`))
+          if (costVal > 0) {
+            valStack.append(el('span', 'model-sub-meta', `估值 ${fmtUsd(costVal)}`))
+          }
+        }
+        append(line, lbl, valStack)
         mr.append(line)
-        mr.append(createSvgRail([{ value: m.netTokens || m.tokens, svgClass: svgColorClass(idx) }], { height: 7, className: 'rail-svg thin', compact: true, total: mTotal }))
+        mr.append(
+          createSvgRail(
+            [{ value: isCostMode ? costVal : tokVal, svgClass: svgColorClass(idx) }],
+            { height: 7, className: 'rail-svg thin', compact: true, total: mTotal }
+          )
+        )
         mList.append(mr)
       })
       pad.append(mList)
@@ -758,14 +826,39 @@
       }
     }
 
+    function accountTitle(g) {
+      if (!g) return ''
+      if (state.privacyHideAccounts) {
+        return g.maskedLabel || g.accountLabel.replace('AGY-', '反重力 ').replace('Codex-', 'Codex ')
+      }
+      return g.displayName || g.maskedLabel || g.accountLabel.replace('AGY-', '反重力 ').replace('Codex-', 'Codex ')
+    }
+
     const head = el('div', 'between wrap-row')
     head.append(el('h2', 'card-h2', '反重力 · 5 小时额度'))
+    const headRight = el('div', 'flex-row')
     if (bestGroup) {
-      const shortName = bestGroup.accountLabel.replace('AGY-', '反重力 ')
-      head.append(el('span', 'tag tabular', `推荐切 ${shortName} · 余 ${Math.round(bestGroup.minRemainingPct)}%`))
+      headRight.append(el('span', 'tag tabular', `推荐切 ${accountTitle(bestGroup)} · 余 ${Math.round(bestGroup.minRemainingPct)}%`))
     } else {
-      head.append(el('span', 'tag tag-accent', `活跃 ${activeGroups.length} 号`))
+      headRight.append(el('span', 'tag tag-accent', `活跃 ${activeGroups.length} 号`))
     }
+    const privacyBtn = el(
+      'button',
+      state.privacyHideAccounts ? 'privacy-btn is-on' : 'privacy-btn',
+      state.privacyHideAccounts ? '隐私隐藏中' : '隐私隐藏'
+    )
+    privacyBtn.type = 'button'
+    privacyBtn.setAttribute('aria-pressed', String(state.privacyHideAccounts))
+    privacyBtn.setAttribute('aria-label', '切换账号名隐私隐藏')
+    privacyBtn.addEventListener('click', () => {
+      state.privacyHideAccounts = !state.privacyHideAccounts
+      try {
+        localStorage.setItem('tmp:privacyHide', state.privacyHideAccounts ? '1' : '0')
+      } catch {}
+      render()
+    })
+    headRight.append(privacyBtn)
+    head.append(headRight)
     card.append(head)
 
     if (state.highlightedProject) {
@@ -793,10 +886,13 @@
       const left = el('div', 'flex-row')
       const pct = Math.round(g.peakUsedPct)
       const isBest = Boolean(bestGroup && bestGroup.accountGroupKey === g.accountGroupKey && !g.isDormant)
-      const displayName = g.accountLabel.replace('AGY-', '反重力 ').replace('Codex-', 'Codex ')
+      const displayName = accountTitle(g)
       left.append(el('b', '', displayName))
       const pctClass = g.isDormant ? '' : pct >= 80 ? 'pct-hot' : isBest ? 'pct-best' : 'pct-mid'
       left.append(el('strong', `account-pct tabular ${pctClass}`, `${pct}%`))
+      if (g.isCurrentAccount) {
+        left.append(el('span', 'pill-mini pill-current', '当前使用'))
+      }
       if (g.isDormant) {
         left.append(el('span', 'pill-mini pill-muted', '已重置/沉睡'))
       } else if (pct >= 80) {
@@ -880,7 +976,8 @@
     const rangeSeg = el('div', 'seg')
     for (const r of [
       { key: '7d', label: '7天' },
-      { key: '30d', label: '30天' }
+      { key: '30d', label: '30天' },
+      { key: 'all', label: '全部' }
     ]) {
       const btn = el('button', '', r.label)
       btn.type = 'button'
@@ -911,7 +1008,12 @@
     append(head, controls)
     card.append(head)
 
-    const series = state.trendRange === '30d' ? data.trend30d : data.trend7d
+    const series =
+      state.trendRange === 'all'
+        ? (Array.isArray(data.trendAll) ? data.trendAll : [])
+        : state.trendRange === '30d'
+          ? data.trend30d
+          : data.trend7d
     if (!Array.isArray(series) || series.length === 0) {
       card.append(el('div', 'empty-state', '暂无趋势数据'))
       return card
@@ -1059,7 +1161,7 @@
     } else if (cur.isFocused) {
       rightTags.append(el('span', 'tag tag-accent', '当前窗口'))
     }
-    rightTags.append(el('span', 'tag tabular', `省 ${fmtUsd(cur.savedUsd)}`))
+    rightTags.append(el('span', 'tag tabular', `本会话估值 ${fmtUsd(cur.actualUsd)}`))
     append(head, rightTags)
     card.append(head)
 
@@ -1094,6 +1196,66 @@
     append(boxCum, el('small', '', '整场累计命中率'), el('b', `tabular ${toneClass(cumRate)}`, fmtPct(cumRate)))
     append(duo, boxLatest, boxCum)
     card.append(duo)
+
+    // Live cache freshness countdown bar (pure DOM + SVG geometry, updated in-place every 1s)
+    const ttlSec = Math.max(60, Math.min(3600, Number(data.cacheTtlSec) || 300))
+    const lastMs = Number(cur.lastActivityMs || cur.updatedAtMs) || 0
+    const ttlBar = el('div', 'ttl-bar')
+    const ttlHead = el('div', 'ttl-head')
+    const ttlMain = el('span', 'ttl-main tabular', '')
+    const ttlSub = el('span', 'ttl-sub', '')
+    ttlHead.append(ttlMain)
+    const ttlSvg = svgEl('svg', { viewBox: '0 0 1000 5', width: 1000, height: 5, preserveAspectRatio: 'none', class: 'ttl-svg', 'aria-hidden': 'true' })
+    ttlSvg.append(svgEl('rect', { x: 0, y: 0, width: 1000, height: 5, rx: 2.5, class: 'svg-c-track' }))
+    const ttlFill = svgEl('rect', { x: 0, y: 0, width: 0, height: 5, rx: 2.5, class: 'svg-ttl-fresh' })
+    ttlSvg.append(ttlFill)
+    append(ttlBar, ttlHead, ttlSvg, ttlSub)
+    card.append(ttlBar)
+
+    function updateTtlBar() {
+      if (!lastMs) {
+        ttlBar.className = 'ttl-bar ttl-expired'
+        ttlMain.textContent = '暂无最近活动时间'
+        ttlSub.textContent = '再次对话将建立缓存上下文'
+        ttlFill.setAttribute('width', '0')
+        ttlFill.setAttribute('class', 'svg-ttl-expired')
+        return
+      }
+      const elapsedSec = Math.max(0, Math.floor((Date.now() - lastMs) / 1000))
+      const remainingSec = ttlSec - elapsedSec
+      if (remainingSec > 60) {
+        const mm = String(Math.floor(remainingSec / 60)).padStart(2, '0')
+        const ss = String(remainingSec % 60).padStart(2, '0')
+        const pctW = Math.max(20, Math.min(1000, Math.round((remainingSec / ttlSec) * 1000)))
+        ttlBar.className = 'ttl-bar ttl-fresh'
+        ttlMain.textContent = `缓存保鲜中 · 剩 ${mm}:${ss}`
+        ttlSub.textContent = '此时间内续聊可继续复用缓存，避免重复计费'
+        ttlFill.setAttribute('width', String(pctW))
+        ttlFill.setAttribute('class', 'svg-ttl-fresh')
+      } else if (remainingSec > 0) {
+        const ss = String(remainingSec).padStart(2, '0')
+        const pctW = Math.max(12, Math.min(1000, Math.round((remainingSec / ttlSec) * 1000)))
+        ttlBar.className = 'ttl-bar ttl-warn'
+        ttlMain.textContent = `缓存即将过期 · 剩 00:${ss}`
+        ttlSub.textContent = '建议尽快发送下一轮，防止缓存失效白烧额度'
+        ttlFill.setAttribute('width', String(pctW))
+        ttlFill.setAttribute('class', 'svg-ttl-warn')
+      } else {
+        const overdueMin = Math.max(1, Math.floor(Math.abs(remainingSec) / 60))
+        ttlBar.className = 'ttl-bar ttl-expired'
+        ttlMain.textContent = `缓存可能已失效（已过 ${overdueMin} 分钟）`
+        ttlSub.textContent = '再次对话将重新建立缓存上下文'
+        ttlFill.setAttribute('width', '0')
+        ttlFill.setAttribute('class', 'svg-ttl-expired')
+      }
+    }
+    updateTtlBar()
+    if (state.ttlTimer) clearInterval(state.ttlTimer)
+    state.ttlTimer = setInterval(() => {
+      if (!document.hidden && ttlBar.isConnected) {
+        updateTtlBar()
+      }
+    }, 1_000)
 
     // 3 compact cumulative stats
     card.append(el('div', 'muted-xs', `整场累计 · ${cur.sourceLabel} · ${cur.model} · ${cur.turnCount} 轮`))
@@ -1168,7 +1330,7 @@
       renderQuotasCard(data),
       renderTrendCard(data),
       renderCurrentSessionCard(data),
-      el('footer', 'footer-note', '本地只读 · 零外链 · 严格脱敏 · 额度与项目看板 v2.0')
+      el('footer', 'footer-note', '本地只读 · 零外链 · 严格脱敏 · 额度与项目看板 v2.1')
     )
 
     if (state.toast) {
@@ -1193,6 +1355,9 @@
       const savedTheme = localStorage.getItem('tmp:theme')
       if (savedTheme && THEME_ORDER.includes(savedTheme)) {
         applyTheme(savedTheme)
+      }
+      if (localStorage.getItem('tmp:privacyHide') === '1') {
+        state.privacyHideAccounts = true
       }
     } catch {}
     render()

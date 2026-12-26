@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process'
 import type { OrcaWorkerApi } from 'orca/worker'
 import {
   buildDashboardPayload,
@@ -8,8 +9,14 @@ import {
   formatCompactTokens,
   type FocusHint
 } from './aggregator.ts'
-import { loadOrcaData, parseProjectAliasesSetting, sanitizeText } from './readers.ts'
-import type { DashboardPayload, NormalizedSession, RangeKey } from './types.ts'
+import {
+  buildAccountShortNameMap,
+  loadOrcaData,
+  parseAccountAliasesSetting,
+  parseProjectAliasesSetting,
+  sanitizeText
+} from './readers.ts'
+import type { DashboardPayload, LiveAccountMeta, NormalizedSession, RangeKey } from './types.ts'
 
 const MAX_RPC_BYTES = 500_000
 const ITEM_ID = 'metrics-pro'
@@ -27,7 +34,7 @@ let pollTimer: ReturnType<typeof setTimeout> | null = null
 let generation = 0
 
 function normalizeRange(raw: unknown): RangeKey {
-  if (raw === '7d' || raw === '30d' || raw === 'today') return raw
+  if (raw === '7d' || raw === '30d' || raw === 'all' || raw === 'today') return raw
   return 'today'
 }
 
@@ -195,8 +202,64 @@ export default function activate(api: OrcaWorkerApi) {
 
   let cachedData: ReturnType<typeof loadOrcaData> | null = null
   let cachedAtMs = 0
+  let cachedAccountRaw: { accounts: Array<{ id?: string; email?: string }>; currentId: string } | null = null
+  let cachedAccountAtMs = 0
   let lastBarSig = ''
   const CACHE_TTL_MS = 2_000
+  const ACCOUNT_CACHE_TTL_MS = 60_000
+
+  function execOrcaAccountList(): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const opts = { timeout: 3_000, shell: false as const, windowsHide: true, maxBuffer: 256 * 1024 }
+      if (process.platform === 'win32') {
+        const comspec = process.env.ComSpec || 'cmd.exe'
+        execFile(comspec, ['/d', '/s', '/c', 'orca account list --json'], opts, (err, stdout) => {
+          if (err) reject(err)
+          else resolve(String(stdout || ''))
+        })
+      } else {
+        execFile('orca', ['account', 'list', '--json'], opts, (err, stdout) => {
+          if (err) reject(err)
+          else resolve(String(stdout || ''))
+        })
+      }
+    })
+  }
+
+  async function fetchAntigravityAccountMeta(aliases: Map<string, string>): Promise<LiveAccountMeta> {
+    const now = Date.now()
+    if (!cachedAccountRaw || now - cachedAccountAtMs >= ACCOUNT_CACHE_TTL_MS) {
+      try {
+        const stdout = await execOrcaAccountList()
+        const parsed = JSON.parse(stdout)
+        const agy = parsed?.result?.antigravity ?? parsed?.antigravity
+        const rawList = Array.isArray(agy?.accounts) ? agy.accounts : []
+        const accounts = rawList
+          .filter((a: any) => a && typeof a.id === 'string' && a.id.trim())
+          .map((a: any) => ({
+            id: String(a.id).trim(),
+            email: typeof a.email === 'string' ? a.email.trim() : undefined
+          }))
+        const currentId = String(agy?.activeAccountId || agy?.selectedAccountId || '').trim()
+        cachedAccountRaw = { accounts, currentId }
+      } catch {
+        // Silent graceful fallback; never fail dashboard load if CLI unavailable or times out
+        cachedAccountRaw = cachedAccountRaw || { accounts: [], currentId: '' }
+      }
+      cachedAccountAtMs = Date.now()
+    }
+
+    const displayNames = new Map<string, string>()
+    const currentAccountIds = new Map<string, string>()
+    const shortNames = buildAccountShortNameMap(cachedAccountRaw.accounts, aliases)
+    for (const [idLower, shortName] of shortNames.entries()) {
+      displayNames.set(`antigravity|${idLower}`, shortName)
+    }
+    if (cachedAccountRaw.currentId) {
+      currentAccountIds.set('antigravity', cachedAccountRaw.currentId)
+    }
+    return { displayNames, currentAccountIds }
+  }
 
   async function buildLiveWorkspaceLabelMap(): Promise<Map<string, string>> {
     const map = new Map<string, string>()
@@ -218,8 +281,13 @@ export default function activate(api: OrcaWorkerApi) {
     const override = typeof overrideRaw === 'string' && overrideRaw.trim() ? overrideRaw.trim() : undefined
     const aliasesRaw = await readSettingSafe(api, 'projectAliases')
     const projectAliases = parseProjectAliasesSetting(aliasesRaw)
-    const liveLabels = await buildLiveWorkspaceLabelMap()
-    const loaded = loadOrcaData(override, liveLabels, projectAliases)
+    const acctAliasesRaw = await readSettingSafe(api, 'accountAliases')
+    const accountAliases = parseAccountAliasesSetting(acctAliasesRaw)
+    const [liveLabels, accountMeta] = await Promise.all([
+      buildLiveWorkspaceLabelMap(),
+      fetchAntigravityAccountMeta(accountAliases)
+    ])
+    const loaded = loadOrcaData(override, liveLabels, projectAliases, accountMeta)
     cachedData = loaded
     cachedAtMs = Date.now()
     return loaded
@@ -251,7 +319,7 @@ export default function activate(api: OrcaWorkerApi) {
             : 'neutral'
       const tooltipLines = [
         `额度与项目看板 · 今日消耗 ${formatCompactTokens(today.kpi.totalTokens)}`,
-        `缓存命中率 ${today.kpi.cacheHitRate}% · 估值 $${today.kpi.actualUsd.toFixed(2)}（省 $${today.kpi.savedUsd.toFixed(2)}）`,
+        `缓存命中率 ${today.kpi.cacheHitRate}% · API 估值 $${today.kpi.actualUsd.toFixed(2)}`,
         `活跃项目 ${today.kpi.activeProjects} 个 · 活跃 5h 账号 ${quotas.activeGroupCount} 个`
       ]
       const tooltip = clampStr(tooltipLines.join('\n'), 256)
@@ -358,8 +426,10 @@ export default function activate(api: OrcaWorkerApi) {
     const data = await getLoadedData(force)
     const focusHint = await detectFocusedHint()
     const themeRaw = await readSettingSafe(api, 'panelTheme')
+    const ttlRaw = await readSettingSafe(api, 'cacheTtlMinutes')
+    const ttlNum = ttlRaw !== undefined && ttlRaw !== null && ttlRaw !== '' ? Number(ttlRaw) : 5
     const payload: DashboardPayload & { theme: string } = {
-      ...buildDashboardPayload(data, range, selectedSessionKey, Date.now(), focusHint),
+      ...buildDashboardPayload(data, range, selectedSessionKey, Date.now(), focusHint, ttlNum),
       theme: themeRaw === 'light' || themeRaw === 'dark' ? themeRaw : 'auto'
     }
     return payload

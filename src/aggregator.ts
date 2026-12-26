@@ -67,13 +67,15 @@ function startOfLocalDayMs(nowMs: number, offsetDays = 0): number {
 function rangeLabel(range: RangeKey): string {
   if (range === 'today') return '今日'
   if (range === '7d') return '近 7 天'
-  return '近 30 天'
+  if (range === '30d') return '近 30 天'
+  return '历史总'
 }
 
 function rangeStartMs(range: RangeKey, nowMs: number): number {
   if (range === 'today') return startOfLocalDayMs(nowMs, 0)
   if (range === '7d') return startOfLocalDayMs(nowMs, -6)
-  return startOfLocalDayMs(nowMs, -29)
+  if (range === '30d') return startOfLocalDayMs(nowMs, -29)
+  return 0
 }
 
 function round2(v: number): number {
@@ -348,7 +350,7 @@ export function buildProjectsPayload(
   nowMs = Date.now()
 ): ProjectsPayload {
   const startMs = rangeStartMs(range, nowMs)
-  const startDay = toLocalDayKey(startMs)
+  const startDay = range === 'all' ? '0000-01-01' : toLocalDayKey(startMs)
   const endDay = toLocalDayKey(nowMs)
   const map = new Map<string, ProjectBucket>()
   const globalModelMap = new Map<string, ModelAccum>()
@@ -518,6 +520,7 @@ export function buildProjectsPayload(
   // Build global model distribution (by netTokens when available, else totalTokens)
   const useNetGlobal = grandNetTokens > 0
   const globalDenom = useNetGlobal ? grandNetTokens : grandTotalTokens
+  const globalCostDenom = grandActualUsd > 0 ? grandActualUsd : 0
   const modelDistribution: GlobalModelDistributionRow[] = Array.from(globalModelMap.values())
     .filter((m) => (useNetGlobal ? m.netTokens : m.tokens) > 0)
     .sort((a, b) => (useNetGlobal ? b.netTokens - a.netTokens : b.tokens - a.tokens))
@@ -525,6 +528,7 @@ export function buildProjectsPayload(
     .map((m) => {
       const cacheDenom = m.uncachedInput + m.cached + m.cacheWrite
       const metric = useNetGlobal ? m.netTokens : m.tokens
+      const roundedCost = round4(m.actualUsd)
       return {
         model: m.model,
         label: shortenModelLabel(m.model),
@@ -532,7 +536,9 @@ export function buildProjectsPayload(
         netTokens: Math.round(m.netTokens),
         sharePct: globalDenom > 0 ? round2((metric / globalDenom) * 100) : 0,
         cacheHitRate: cacheDenom > 0 ? round2((m.cached / cacheDenom) * 100) : 0,
-        actualUsd: round4(m.actualUsd),
+        actualUsd: roundedCost,
+        costUsd: roundedCost,
+        costSharePct: globalCostDenom > 0 ? round2((m.actualUsd / globalCostDenom) * 100) : 0,
         savedUsd: round4(m.savedUsd),
         turns: Math.round(m.turns)
       }
@@ -898,6 +904,9 @@ export function buildQuotaPayload(
       provider: s.provider,
       label: s.label,
       accountLabel: s.accountLabel,
+      displayName: s.displayName || '',
+      maskedLabel: s.accountLabel,
+      isCurrentAccount: s.isCurrentAccount === true,
       bucketLabel: s.bucketLabel,
       usedPct: round2(lastPt.usedPct),
       remainingPct: round2(Math.max(0, 100 - lastPt.usedPct)),
@@ -952,10 +961,15 @@ export function buildQuotaPayload(
     const hasEstimated = buckets.some((b) => b.modeSummary === 'estimated')
     const hasExact = buckets.some((b) => b.modeSummary === 'exact')
     const modeSummary: AttributionMode = hasEstimated ? 'estimated' : hasExact ? 'exact' : 'unattributed'
+    const resolvedDisplay = buckets.find((b) => b.displayName)?.displayName || ''
+    const isCurrentAccount = buckets.some((b) => b.isCurrentAccount)
     return {
       accountGroupKey: groupKey,
       provider: buckets[0].provider,
       accountLabel: buckets[0].accountLabel,
+      displayName: resolvedDisplay,
+      maskedLabel: buckets[0].accountLabel,
+      isCurrentAccount,
       isDormant,
       peakUsedPct: round2(peakUsedPct),
       minRemainingPct: round2(minRemainingPct),
@@ -969,6 +983,33 @@ export function buildQuotaPayload(
     if (a.isDormant !== b.isDormant) return a.isDormant ? 1 : -1
     return b.peakUsedPct - a.peakUsedPct
   })
+
+  // Assign contiguous 1-based maskedLabel per provider (fixes skipped numbering like 反重力 2/3/4)
+  const providerSeq = new Map<string, number>()
+  for (const g of groups) {
+    const p = g.provider.toLowerCase()
+    const nextIdx = (providerSeq.get(p) || 0) + 1
+    providerSeq.set(p, nextIdx)
+    const provTitle =
+      p === 'antigravity'
+        ? '反重力'
+        : p === 'codex'
+          ? 'Codex'
+          : p === 'claude'
+            ? 'Claude'
+            : p === 'gemini'
+              ? 'Gemini'
+              : g.provider.toUpperCase()
+    const maskedLabel = `${provTitle} ${nextIdx}`
+    g.maskedLabel = maskedLabel
+    if (!g.displayName) {
+      g.displayName = maskedLabel
+    }
+    for (const b of g.buckets) {
+      b.maskedLabel = maskedLabel
+      if (!b.displayName) b.displayName = g.displayName
+    }
+  }
 
   const activeGroupCount = groups.filter((g) => !g.isDormant).length
   const dormantGroupCount = groups.length - activeGroupCount
@@ -1132,6 +1173,11 @@ export function buildSessionsPayload(
       cum.uncachedInput + cum.cached + cum.cacheWrite > 0
     )
 
+    const lastActivityMs = Math.max(
+      0,
+      Math.round(s.latestTurn?.endedAtMs || s.latestTurn?.startedAtMs || s.updatedAtMs || 0)
+    )
+
     return {
       key: s.key,
       source: s.source,
@@ -1141,6 +1187,7 @@ export function buildSessionsPayload(
       projectName: s.projectName,
       model: s.model || 'unknown',
       updatedAtMs: s.updatedAtMs,
+      lastActivityMs,
       running: s.running,
       turnCount: s.turnCount,
       cacheStatus: health.status,
@@ -1296,6 +1343,190 @@ export function buildTrendSeries(
   })
 }
 
+function weekStartKey(dayKey: string): { key: string; label: string } {
+  const parts = dayKey.split('-').map(Number)
+  const d = new Date(parts[0], parts[1] - 1, parts[2])
+  const dow = (d.getDay() + 6) % 7 // Monday = 0
+  d.setDate(d.getDate() - dow)
+  const key = toLocalDayKey(d.getTime())
+  return { key, label: `${d.getMonth() + 1}/${d.getDate()}周` }
+}
+
+/**
+ * Builds the all-time history trend series:
+ * - Span <= 30 days: daily bars.
+ * - Span > 30 days: weekly bars if <= 24 weeks, otherwise monthly bars (YYYY-MM).
+ */
+export function buildAllTimeTrendSeries(
+  data: LoadedOrcaData,
+  nowMs = Date.now()
+): DailyTrendPoint[] {
+  const dailyBuckets = new Map<string, {
+    cached: number
+    uncachedInput: number
+    cacheWrite: number
+    output: number
+    actualUsd: number
+    savedUsd: number
+    turns: number
+  }>()
+  const getDayBucket = (dk: string) => {
+    let b = dailyBuckets.get(dk)
+    if (!b) {
+      b = { cached: 0, uncachedInput: 0, cacheWrite: 0, output: 0, actualUsd: 0, savedUsd: 0, turns: 0 }
+      dailyBuckets.set(dk, b)
+    }
+    return b
+  }
+  const codexCoveredDays = new Set<string>()
+  const endDay = toLocalDayKey(nowMs)
+
+  for (const s of data.sessions) {
+    if (s.turns.length > 0) {
+      for (const t of s.turns) {
+        const ts = t.endedAtMs || t.startedAtMs
+        if (ts <= 0 || ts > nowMs + 60_000) continue
+        const dk = toLocalDayKey(ts)
+        const b = getDayBucket(dk)
+        const uncached = normalizeUncachedInput(false, t.input, t.cached, t.cacheWrite)
+        const cost = estimateCostUsd(t.model || s.model, {
+          uncachedInput: uncached,
+          cached: t.cached,
+          cacheWrite: t.cacheWrite,
+          output: t.output
+        })
+        b.cached += t.cached
+        b.uncachedInput += uncached
+        b.cacheWrite += t.cacheWrite
+        b.output += t.output
+        b.actualUsd += cost.actualUsd
+        b.savedUsd += cost.savedUsd
+        b.turns += 1
+        if (s.source === 'codex') codexCoveredDays.add(dk)
+      }
+    } else if (s.updatedAtMs > 0 && s.updatedAtMs <= nowMs + 60_000) {
+      const dk = toLocalDayKey(s.updatedAtMs)
+      const b = getDayBucket(dk)
+      const uncached = normalizeUncachedInput(false, s.totals.input, s.totals.cached, s.totals.cacheWrite)
+      const cost = estimateCostUsd(s.model, {
+        uncachedInput: uncached,
+        cached: s.totals.cached,
+        cacheWrite: s.totals.cacheWrite,
+        output: s.totals.output
+      })
+      b.cached += s.totals.cached
+      b.uncachedInput += uncached
+      b.cacheWrite += s.totals.cacheWrite
+      b.output += s.totals.output
+      b.actualUsd += cost.actualUsd
+      b.savedUsd += cost.savedUsd
+      b.turns += Math.max(1, s.turnCount)
+      if (s.source === 'codex') codexCoveredDays.add(dk)
+    }
+  }
+
+  for (const d of data.codexDaily) {
+    if (d.day > endDay) continue
+    if (codexCoveredDays.has(d.day)) continue
+    const b = getDayBucket(d.day)
+    const uncached = normalizeUncachedInput(true, d.input, d.cached, 0)
+    const cost = estimateCostUsd(d.model, {
+      uncachedInput: uncached,
+      cached: d.cached,
+      cacheWrite: 0,
+      output: d.output
+    })
+    b.cached += d.cached
+    b.uncachedInput += uncached
+    b.output += d.output
+    b.actualUsd += cost.actualUsd
+    b.savedUsd += cost.savedUsd
+    b.turns += d.eventCount
+  }
+
+  const dayKeys = Array.from(dailyBuckets.keys()).sort()
+  if (dayKeys.length === 0) return []
+
+  const firstParts = dayKeys[0].split('-').map(Number)
+  const lastParts = dayKeys[dayKeys.length - 1].split('-').map(Number)
+  const firstMs = new Date(firstParts[0], firstParts[1] - 1, firstParts[2]).getTime()
+  const lastMs = new Date(lastParts[0], lastParts[1] - 1, lastParts[2]).getTime()
+  const spanDays = Math.round((lastMs - firstMs) / 86_400_000) + 1
+
+  const toPoint = (key: string, label: string, b: { cached: number; uncachedInput: number; cacheWrite: number; output: number; actualUsd: number; savedUsd: number; turns: number }): DailyTrendPoint => {
+    const totalTokens = b.cached + b.uncachedInput + b.cacheWrite + b.output
+    const netTokens = b.uncachedInput + b.output
+    const denom = b.cached + b.uncachedInput + b.cacheWrite
+    return {
+      day: key,
+      label,
+      totalTokens: Math.round(totalTokens),
+      netTokens: Math.round(netTokens),
+      cached: Math.round(b.cached),
+      uncachedInput: Math.round(b.uncachedInput),
+      output: Math.round(b.output),
+      actualUsd: round4(b.actualUsd),
+      savedUsd: round4(b.savedUsd),
+      turns: Math.round(b.turns),
+      cacheHitRate: denom > 0 ? round2((b.cached / denom) * 100) : 0
+    }
+  }
+
+  if (spanDays <= 30) {
+    return dayKeys.map((dk) => toPoint(dk, formatDayShortLabel(dk), dailyBuckets.get(dk)!))
+  }
+
+  // Try weekly grouping
+  const weekBuckets = new Map<string, { label: string; cached: number; uncachedInput: number; cacheWrite: number; output: number; actualUsd: number; savedUsd: number; turns: number }>()
+  for (const dk of dayKeys) {
+    const { key, label } = weekStartKey(dk)
+    const src = dailyBuckets.get(dk)!
+    let wb = weekBuckets.get(key)
+    if (!wb) {
+      wb = { label, cached: 0, uncachedInput: 0, cacheWrite: 0, output: 0, actualUsd: 0, savedUsd: 0, turns: 0 }
+      weekBuckets.set(key, wb)
+    }
+    wb.cached += src.cached
+    wb.uncachedInput += src.uncachedInput
+    wb.cacheWrite += src.cacheWrite
+    wb.output += src.output
+    wb.actualUsd += src.actualUsd
+    wb.savedUsd += src.savedUsd
+    wb.turns += src.turns
+  }
+  if (weekBuckets.size <= 24) {
+    return Array.from(weekBuckets.keys())
+      .sort()
+      .map((wk) => {
+        const wb = weekBuckets.get(wk)!
+        return toPoint(wk, wb.label, wb)
+      })
+  }
+
+  // Fallback to monthly grouping (YYYY-MM)
+  const monthBuckets = new Map<string, { cached: number; uncachedInput: number; cacheWrite: number; output: number; actualUsd: number; savedUsd: number; turns: number }>()
+  for (const dk of dayKeys) {
+    const mk = dk.slice(0, 7)
+    const src = dailyBuckets.get(dk)!
+    let mb = monthBuckets.get(mk)
+    if (!mb) {
+      mb = { cached: 0, uncachedInput: 0, cacheWrite: 0, output: 0, actualUsd: 0, savedUsd: 0, turns: 0 }
+      monthBuckets.set(mk, mb)
+    }
+    mb.cached += src.cached
+    mb.uncachedInput += src.uncachedInput
+    mb.cacheWrite += src.cacheWrite
+    mb.output += src.output
+    mb.actualUsd += src.actualUsd
+    mb.savedUsd += src.savedUsd
+    mb.turns += src.turns
+  }
+  return Array.from(monthBuckets.keys())
+    .sort()
+    .slice(-24)
+    .map((mk) => toPoint(mk, mk, monthBuckets.get(mk)!))
+}
+
 export function buildProjectDetailPayload(
   data: LoadedOrcaData,
   projectId: string,
@@ -1303,7 +1534,7 @@ export function buildProjectDetailPayload(
   nowMs = Date.now()
 ): ProjectDetailPayload {
   const startMs = rangeStartMs(range, nowMs)
-  const startDay = toLocalDayKey(startMs)
+  const startDay = range === 'all' ? '0000-01-01' : toLocalDayKey(startMs)
   const endDay = toLocalDayKey(nowMs)
   const targetKey = String(projectId || '').trim()
 
@@ -1501,6 +1732,7 @@ export function buildProjectDetailPayload(
         sharePct: 0,
         cacheHitRate: denom > 0 ? round2((m.cached / denom) * 100) : 0,
         costUsd: round4(m.costUsd),
+        costSharePct: 0,
         savedUsd: round4(m.savedUsd),
         turnCount: Math.round(m.turnCount)
       }
@@ -1509,6 +1741,7 @@ export function buildProjectDetailPayload(
 
   for (const m of models) {
     m.sharePct = totalTokens > 0 ? round2((m.tokens / totalTokens) * 100) : 0
+    m.costSharePct = totalActualUsd > 0 ? round2((m.costUsd / totalActualUsd) * 100) : 0
   }
 
   const sessions: ProjectSessionItem[] = Array.from(sessionMap.values())
@@ -1551,18 +1784,26 @@ export function buildProjectDetailPayload(
   }
 }
 
+export function clampCacheTtlSec(rawMinutes?: number): number {
+  const n = Number(rawMinutes)
+  const mins = Number.isFinite(n) ? Math.min(60, Math.max(1, n)) : 5
+  return Math.round(mins * 60)
+}
+
 export function buildDashboardPayload(
   data: LoadedOrcaData,
   range: RangeKey = 'today',
   selectedSessionKey?: string | null,
   nowMs = Date.now(),
-  focusHint?: FocusHint | null
+  focusHint?: FocusHint | null,
+  cacheTtlMinutes = 5
 ): DashboardPayload {
   const projects = buildProjectsPayload(data, range, nowMs)
   const quotas = buildQuotaPayload(data, nowMs)
   const sessions = buildSessionsPayload(data, selectedSessionKey, nowMs, focusHint)
   const trend7d = buildTrendSeries(data, 7, nowMs)
   const trend30d = buildTrendSeries(data, 30, nowMs)
+  const trendAll = buildAllTimeTrendSeries(data, nowMs)
 
   return {
     range: projects.range,
@@ -1578,8 +1819,10 @@ export function buildDashboardPayload(
     selectedSessionKey: sessions.selectedKey,
     defaultSessionKey: sessions.defaultSessionKey,
     hasFocusedMatch: sessions.hasFocusedMatch,
+    cacheTtlSec: clampCacheTtlSec(cacheTtlMinutes),
     trend7d,
     trend30d,
+    trendAll,
     sources: data.sources,
     warnings: data.warnings,
     generatedAtMs: nowMs

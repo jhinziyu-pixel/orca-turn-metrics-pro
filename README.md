@@ -1,17 +1,18 @@
 # Turn Metrics Pro · 额度与项目看板
 
-面向 Orca 的 **100% 本地只读、零外部依赖、零 CSP 警告** 用量与额度归因看板插件。
+面向 Orca 的 **多 Agent / 多项目协作额度精细化归因看板**——**100% 本地只读、零外部依赖、零 CSP 警告**。
 
-A local, read-only, zero-dependency Orca plugin that visualizes per-project net token spend, exposed model chips, 5-hour quota attribution across accounts, zero-flicker net-zoom trend charts, and active session cache health.
+A local, read-only, zero-dependency Orca plugin built for multi-agent / multi-project workflows: per-project net token spend, exposed model chips, 5-hour quota attribution across accounts, zero-flicker net-zoom trend charts, session cache health, and live prompt cache freshness countdown.
 
 ## 核心特性
 
-- **极光净消耗 Hero**：首屏突出净消耗（未命中输入 + 模型输出），紧凑锚定 API 实付估值、缓存已省金额与缓存命中率徽章。
-- **项目占比 / 模型分布双视图**：支持「今日 / 7天 / 30天」切换，项目行外露 Top 3 精简模型微芯片（如 `Neon`、`Helium`、`Astra`、`Opus`），超过 5 个项目时自动折叠长尾保持首屏清爽。
+- **极光净消耗 Hero**：首屏突出净消耗（未命中输入 + 模型输出），紧凑锚定真实 API 估值与缓存命中率徽章。
+- **项目占比 / 模型分布双视图**：支持「今日 / 7天 / 30天 / 全部」切换，项目行外露 Top 3 精简模型微芯片（如 `Neon`、`Helium`、`Astra`、`Opus`），超过 5 个项目时自动折叠长尾保持首屏清爽；「模型分布」支持 **「按用量 / 按价格」** 一键切换排行榜（按 API 价格倒序展示真实估值与占比）。
 - **项目详情下钻与一键直达**：点击项目右侧 `›` 查看项目内模型分布与按消耗倒序的对话列表，支持「直达对话 ↗」（自动聚焦运行中终端 / 尝试 `agent.resume` / 降级打开工作区）与「打开工作区 ↗」。
-- **多账号 5 小时额度时间窗归因**：自动过滤镜像 `default` 槽位（仅在某供应商只有 `default` 时保留），严格同供应商匹配与能量守恒分摊，诚实标注 `精确` / `估算` / `未归类`，右上角自动给出「推荐切 X 号 · 余 YY%」，行内自带 `快见底` / `推荐切此号` / `半血` 决策胶囊。
-- **零闪烁消费趋势图**：支持「全量 / 净消耗放大」一键切换（默认净消耗放大），采用纯 SVG 原生几何属性 + 宽列热区 + 固定高度摘要栏原地更新，彻底杜绝抖动与闪烁。
+- **多账号 5 小时额度时间窗归因**：自动过滤镜像 `default` 槽位（仅在某供应商只有 `default` 时保留），动态读取本机 Antigravity 账号短名（仅取邮箱前缀、重复前缀自动附域名首段，绝不返回完整邮箱）并标记 **`当前使用`**，同时提供一键 **`隐私隐藏`** 开关（录屏演示时秒切 `反重力 1 / 2 / 3`）；严格同供应商匹配与能量守恒分摊，诚实标注 `精确` / `估算` / `未归类`，右上角自动给出「推荐切 xxx · 余 YY%」。
+- **零闪烁消费趋势图**：支持「7天 / 30天 / 全部」（历史超过 30 天时自动按周/月归并）与「全量 / 净消耗放大」一键切换（默认净消耗放大），采用纯 SVG 原生几何属性 + 宽列热区 + 固定高度摘要栏原地更新，彻底杜绝抖动与闪烁。
 - **当前会话双口径与自动跟随**：并排展示「本轮缓存命中率」与「整场累计命中率」及 3 列累计 Token 统计；默认跟随当前聚焦的 Orca 窗口/工作区，支持下拉切换与一键「回到当前窗口」。
+- **缓存保鲜倒计时提醒**：基于 `lastActivityMs` 与可配置 `cacheTtlMinutes`（默认 5 分钟）每秒实时倒计时（青绿保鲜 / 琥珀即将过期 / 灰态已失效），防多项目切换时忘记续聊导致缓存失效白烧额度。
 - **开箱即用**：零外部 npm 运行时依赖，无需 `npm install`；跨平台自动探测 Orca 数据目录（Windows `%APPDATA%/orca`、macOS `~/Library/Application Support/orca`、Linux `$XDG_CONFIG_HOME/orca` 或 `~/.config/orca`，亦支持 `ORCA_DATA_DIR` 环境变量覆盖）。
 
 ## 一键安装
@@ -42,6 +43,8 @@ orca plugin dev load .
 | `pollIntervalSec` | `15` | 后台状态栏只读刷新间隔（秒，最小 5s） |
 | `dataRootOverride` | `""` | 自定义 Orca 数据根目录（留空则自动探测） |
 | `projectAliases` | `"{}"` | 可选 JSON 路径别名映射，如 `{"/workspace/my-app":"My App"}`（留空则自动使用 Orca 工作区显示名） |
+| `accountAliases` | `"{}"` | 可选 JSON 账号别名映射，如 `{"alice":"主力号"}`（绝不存储或展示完整邮箱） |
+| `cacheTtlMinutes` | `5` | Prompt Cache 预计有效时长（分钟，范围 `1–60`），用于当前会话保鲜倒计时提醒 |
 
 ## 隐私与安全声明
 

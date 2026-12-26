@@ -5,6 +5,7 @@ import path from 'node:path'
 import type {
   CodexDailyRecord,
   DataSourceStatus,
+  LiveAccountMeta,
   LoadedOrcaData,
   NormalizedSession,
   NormalizedTurn,
@@ -458,7 +459,89 @@ export function parseCodexDaily(
   return out
 }
 
-export function parseQuotaSeries(readingsData: any): QuotaSeries[] {
+export function parseAccountAliasesSetting(raw: unknown): Map<string, string> {
+  const map = new Map<string, string>()
+  if (!raw) return map
+  let obj: Record<string, unknown> | null = null
+  if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>
+      }
+    } catch {
+      return map
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>
+  }
+  if (!obj) return map
+  for (const [k, v] of Object.entries(obj)) {
+    const key = String(k || '').trim().toLowerCase()
+    const rawVal = typeof v === 'string' ? v.trim() : ''
+    // Never allow full email in display alias
+    const cleanVal = rawVal.includes('@') ? rawVal.split('@')[0].trim() : rawVal
+    const safeVal = sanitizeText(cleanVal, 32)
+    if (key && safeVal) {
+      map.set(key, safeVal)
+    }
+  }
+  return map
+}
+
+/**
+ * Builds safe short account display names from `{ id, email }` records.
+ * - Prefers user `aliases` match (by id, full email, or local-part).
+ * - Otherwise uses email local-part before `@`.
+ * - Disambiguates duplicate local-parts using domain first segment, e.g. `alice (gmail)`.
+ * - NEVER returns a full email address, subject, credential, or UUID.
+ */
+export function buildAccountShortNameMap(
+  accounts: Array<{ id?: string; email?: string }>,
+  aliases?: Map<string, string>
+): Map<string, string> {
+  const result = new Map<string, string>()
+  const parsed: Array<{ id: string; alias?: string; local: string; domainHead: string }> = []
+  const localCounts = new Map<string, number>()
+
+  for (const acct of accounts) {
+    const id = String(acct?.id || '').trim()
+    if (!id) continue
+    const rawEmail = String(acct?.email || '').trim()
+    const atIdx = rawEmail.indexOf('@')
+    const local = atIdx > 0 ? rawEmail.slice(0, atIdx).trim() : ''
+    const domain = atIdx >= 0 ? rawEmail.slice(atIdx + 1).trim() : ''
+    const domainHead = domain ? (domain.split('.')[0] || '').trim() : ''
+
+    const aliasHit =
+      aliases?.get(id.toLowerCase()) ||
+      (rawEmail ? aliases?.get(rawEmail.toLowerCase()) : undefined) ||
+      (local ? aliases?.get(local.toLowerCase()) : undefined)
+
+    if (!aliasHit && local) {
+      const k = local.toLowerCase()
+      localCounts.set(k, (localCounts.get(k) || 0) + 1)
+    }
+    parsed.push({ id, alias: aliasHit, local, domainHead })
+  }
+
+  for (const item of parsed) {
+    if (item.alias) {
+      result.set(item.id.toLowerCase(), sanitizeText(item.alias, 32))
+      continue
+    }
+    if (!item.local) continue
+    const count = localCounts.get(item.local.toLowerCase()) || 0
+    const rawName = count > 1 && item.domainHead ? `${item.local} (${item.domainHead})` : item.local
+    const safeName = sanitizeText(rawName.replace(/@/g, ''), 32)
+    if (safeName) {
+      result.set(item.id.toLowerCase(), safeName)
+    }
+  }
+  return result
+}
+
+export function parseQuotaSeries(readingsData: any, accountMeta?: LiveAccountMeta): QuotaSeries[] {
   if (!readingsData || typeof readingsData !== 'object' || !readingsData.series || typeof readingsData.series !== 'object') {
     return []
   }
@@ -517,6 +600,10 @@ export function parseQuotaSeries(readingsData: any): QuotaSeries[] {
     const accountGroupHash = createHash('sha256').update(`${provider}|${rawAccount}`).digest('hex').slice(0, 10)
     const maskedId = `${provider}_${maskedHash}`
     const accountGroupKey = `${provider}_acct_${accountGroupHash}`
+    const metaKey = `${provider}|${rawAccount.toLowerCase()}`
+    const resolvedDisplayName = accountMeta?.displayNames.get(metaKey)
+    const currentId = accountMeta?.currentAccountIds.get(provider)
+    const isCurrentAccount = Boolean(currentId && currentId.toLowerCase() === rawAccount.toLowerCase())
 
     const rawPoints = Array.isArray(entry.points) ? entry.points : []
     const points: QuotaPoint[] = []
@@ -541,6 +628,8 @@ export function parseQuotaSeries(readingsData: any): QuotaSeries[] {
       isDefaultAccount,
       label: `${accountLabel} · ${bucketLabel}`,
       accountLabel,
+      ...(resolvedDisplayName ? { displayName: resolvedDisplayName } : {}),
+      isCurrentAccount,
       bucketLabel,
       windowMinutes,
       points
@@ -553,7 +642,8 @@ export function parseQuotaSeries(readingsData: any): QuotaSeries[] {
 export function loadOrcaData(
   dataRootOverride?: string,
   liveWorkspaceLabels?: Map<string, string>,
-  projectAliases?: Map<string, string>
+  projectAliases?: Map<string, string>,
+  accountMeta?: LiveAccountMeta
 ): LoadedOrcaData {
   const paths = resolveOrcaDataPaths(dataRootOverride)
   const sources: DataSourceStatus[] = []
@@ -610,7 +700,7 @@ export function loadOrcaData(
   if (!codexRes.ok) warnings.push(`Codex 历史数据不可用：${codexRes.warning}`)
 
   const readingsRes = readJsonSafe(paths.readingsPath)
-  const quotaSeries = readingsRes.ok ? parseQuotaSeries(readingsRes.data) : []
+  const quotaSeries = readingsRes.ok ? parseQuotaSeries(readingsRes.data, accountMeta) : []
   sources.push({
     id: 'readings',
     label: '5h 额度采样序列',

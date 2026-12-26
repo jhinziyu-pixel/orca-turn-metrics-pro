@@ -6,6 +6,8 @@ const data = loadOrcaData()
 const now = Date.now()
 const payload = buildDashboardPayload(data, 'today', null, now)
 const payload7d = buildProjectsPayload(data, '7d', now)
+const payloadAll = buildDashboardPayload(data, 'all', null, now)
+const allBytes = Buffer.byteLength(JSON.stringify(payloadAll), 'utf8')
 const elapsedMs = Math.round(performance.now() - t0)
 const serialized = JSON.stringify(payload)
 const bytes = Buffer.byteLength(serialized, 'utf8')
@@ -15,9 +17,10 @@ const topProj = payload.projects[0] || payload7d.projects[0]
 const detail = topProj ? buildProjectDetailPayload(data, topProj.projectKey, payload.projects[0] ? 'today' : '7d', now) : null
 const detailSerialized = detail ? JSON.stringify(detail) : '{}'
 
-console.log('=== Turn Metrics Pro v2.0 真机只读实测摘要 ===')
+console.log('=== Turn Metrics Pro v2.1.0 真机只读实测摘要 ===')
 console.log(`解析耗时: ${elapsedMs} ms`)
 console.log(`首页 JSON 字节数: ${bytes} bytes (${(bytes / 1024).toFixed(2)} KB) [上限 150 KB]`)
+console.log(`全部历史 JSON 字节数: ${allBytes} bytes (${(allBytes / 1024).toFixed(2)} KB) | 历史总消耗: ${formatCompactTokens(payloadAll.kpi.totalTokens)} | 趋势柱数: ${payloadAll.trendAll.length}`)
 console.log(`今日净消耗: ${formatCompactTokens(payload.kpi.netTokens)} (未命中 ${formatCompactTokens(payload.kpi.uncachedInputTokens)} + 输出 ${formatCompactTokens(payload.kpi.outputTokens)}) | 总消耗: ${formatCompactTokens(payload.kpi.totalTokens)} | 命中率: ${payload.kpi.cacheHitRate}%`)
 console.log(`今日活跃项目: ${payload.kpi.activeProjects} | 全局模型分布数: ${payload.modelDistribution.length}`)
 if (topProj) {
@@ -68,7 +71,7 @@ if (!strictJsonOk || !quotaGroupsValid) {
   console.error('FAIL: payload structure or strict JSON check failed')
   process.exit(1)
 }
-if (bytes > 150_000 || emailLeak || uuidLeak || bearerLeak || winPathLeak || rawFieldLeak || elapsedMs > 2000) {
+if (bytes > 150_000 || allBytes > 150_000 || emailLeak || uuidLeak || bearerLeak || winPathLeak || rawFieldLeak || elapsedMs > 2000) {
   console.error('FAIL: verification gate failed')
   process.exit(1)
 }

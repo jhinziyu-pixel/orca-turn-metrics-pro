@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "turn-metrics-pro",
   "name": "Turn Metrics Pro · 额度归因与项目看板",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "execution": "trusted-worker",
   "license": "MIT",
   "description": "High-clarity local read-only dashboard for per-project net token spend, exposed model chips, 5h quota attribution across accounts, zero-flicker net-zoom trends, and active session cache health. 独立只读用量看板：极光净消耗 Hero、项目占比与外露模型微芯片、多账号 5 小时额度时间窗归因（精确/并发估算诚实标注）、全量/净消耗放大趋势图、当前会话双口径与自动聚焦跟随、一键直达对话。",
@@ -74,6 +74,20 @@
         "description": "Optional JSON map of path prefix to display name, e.g. {\"/workspace/my-app\":\"My App\"}. Leave empty to use Orca workspace display names automatically.",
         "type": "string",
         "default": "{}"
+      },
+      {
+        "key": "accountAliases",
+        "title": "Custom Account Aliases (JSON) / 自定义账号别名（可选）",
+        "description": "Optional JSON map of account id/email prefix to short alias, e.g. {\"alice\":\"主力号\"}. Never stores or displays full email addresses.",
+        "type": "string",
+        "default": "{}"
+      },
+      {
+        "key": "cacheTtlMinutes",
+        "title": "Prompt Cache TTL (Minutes) / 缓存保鲜倒计时（分钟）",
+        "description": "Estimated prompt cache lifetime in minutes (1–60, default 5) for the current session freshness countdown alert.",
+        "type": "number",
+        "default": 5
       }
     ]
   },

@@ -1,4 +1,4 @@
-export type RangeKey = 'today' | '7d' | '30d'
+export type RangeKey = 'today' | '7d' | '30d' | 'all'
 
 export type ComplexityLevel = 'light' | 'regular' | 'medium' | 'heavy'
 
@@ -42,6 +42,8 @@ export interface NormalizedSession {
   projectName: string
   model: string
   updatedAtMs: number
+  /** Best available timestamp (ms) of latest turn activity for cache TTL countdown */
+  lastActivityMs: number
   running: boolean
   turnCount: number
   totals: {
@@ -77,6 +79,13 @@ export interface QuotaPoint {
   resetAtSec: number | null
 }
 
+export interface LiveAccountMeta {
+  /** Keyed by `${provider}|${rawAccountId}` (lowercased) -> safe short display name (never full email) */
+  displayNames: Map<string, string>
+  /** Keyed by provider (lowercased) -> active/selected raw account id */
+  currentAccountIds: Map<string, string>
+}
+
 export interface QuotaSeries {
   /** Strictly masked non-reversible internal key (hash-based) */
   maskedId: string
@@ -90,6 +99,10 @@ export interface QuotaSeries {
   label: string
   /** Account group label, e.g. AGY-1 */
   accountLabel: string
+  /** Optional safe short account name (alias or email local-part, never full email) */
+  displayName?: string
+  /** True when this account is the currently active/selected account */
+  isCurrentAccount?: boolean
   /** Bucket label, e.g. Gemini 5h / 3P 5h / 5h 额度 */
   bucketLabel: string
   /** Window duration in minutes (300 for 5h) */
@@ -135,6 +148,8 @@ export interface GlobalModelDistributionRow {
   sharePct: number
   cacheHitRate: number
   actualUsd: number
+  costUsd: number
+  costSharePct: number
   savedUsd: number
   turns: number
 }
@@ -199,6 +214,9 @@ export interface AccountQuotaCard {
   provider: string
   label: string
   accountLabel: string
+  displayName: string
+  maskedLabel: string
+  isCurrentAccount: boolean
   bucketLabel: string
   usedPct: number
   remainingPct: number
@@ -223,6 +241,9 @@ export interface AccountQuotaGroup {
   accountGroupKey: string
   provider: string
   accountLabel: string
+  displayName: string
+  maskedLabel: string
+  isCurrentAccount: boolean
   isDormant: boolean
   peakUsedPct: number
   minRemainingPct: number
@@ -250,6 +271,8 @@ export interface SessionCardItem {
   projectName: string
   model: string
   updatedAtMs: number
+  /** Best available timestamp (ms) of latest turn activity for cache TTL countdown */
+  lastActivityMs: number
   running: boolean
   turnCount: number
   cacheStatus: CacheHealthStatus
@@ -320,6 +343,7 @@ export interface ProjectModelBreakdownRow {
   sharePct: number
   cacheHitRate: number
   costUsd: number
+  costSharePct: number
   savedUsd: number
   turnCount: number
 }
@@ -371,8 +395,11 @@ export interface DashboardPayload {
   selectedSessionKey: string | null
   defaultSessionKey: string | null
   hasFocusedMatch: boolean
+  /** Configured prompt cache TTL window in seconds (clamped 60..3600, default 300) */
+  cacheTtlSec: number
   trend7d: DailyTrendPoint[]
   trend30d: DailyTrendPoint[]
+  trendAll: DailyTrendPoint[]
   sources: DataSourceStatus[]
   warnings: string[]
   generatedAtMs: number

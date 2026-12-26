@@ -4,17 +4,19 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  buildAllTimeTrendSeries,
   buildDashboardPayload,
   buildProjectDetailPayload,
   buildProjectsPayload,
   buildQuotaPayload,
   buildSessionsPayload,
   buildTrendSeries,
+  clampCacheTtlSec,
   extractCurrentCyclePoints,
   shortenModelLabel
 } from '../src/aggregator.ts'
 import { lookupModelPrice } from '../src/pricing.ts'
-import { loadOrcaData, localizeSessionTitle, maskAccountId, parseProjectAliasesSetting, parseQuotaSeries, resolveProjectIdentity, sanitizeText } from '../src/readers.ts'
+import { buildAccountShortNameMap, loadOrcaData, localizeSessionTitle, maskAccountId, parseAccountAliasesSetting, parseProjectAliasesSetting, parseQuotaSeries, resolveProjectIdentity, sanitizeText } from '../src/readers.ts'
 import type { LoadedOrcaData } from '../src/types.ts'
 
 const BASE_NOW = new Date('2026-12-26T14:00:00+08:00').getTime()
@@ -946,12 +948,216 @@ test('v2.0: topModels 生成与排序、netTokens 与全局 modelDistribution �
   assert.equal(res.modelDistribution.length, 3)
   assert.equal(res.modelDistribution[0].label, 'Neon')
   assert.equal(res.modelDistribution[0].netTokens, 160)
+  const costSum = res.modelDistribution.reduce((s, m) => s + m.costUsd, 0)
+  const costShareSum = res.modelDistribution.reduce((s, m) => s + m.costSharePct, 0)
+  assert.ok(costSum > 0, 'modelDistribution 应输出真实正值 costUsd')
+  assert.ok(Math.abs(costShareSum - 100) < 0.2, `costSharePct 总和应接近 100%，实际 ${costShareSum}`)
+  assert.ok(Math.abs(costSum - res.kpi.actualUsd) < 0.001, 'modelDistribution costUsd 之和应与 KPI 一致')
 
   const trend = buildTrendSeries(data, 7, BASE_NOW)
   const todayPt = trend[trend.length - 1]
   assert.equal(todayPt.netTokens, 300)
   assert.equal(todayPt.uncachedInput, 200)
   assert.equal(todayPt.output, 100)
+})
+
+test('v2.1: 模型价格占比零值保护与 panel/ 移除缓存已省文案扫描', () => {
+  const tMs = BASE_NOW - 5 * 60_000
+  const unpricedData = makeBaseData({
+    sessions: [
+      {
+        key: 'local:u1',
+        source: 'local',
+        sessionId: 'local:hu1',
+        title: '本地未定价模型',
+        projectKey: 'proj:local',
+        projectName: 'local-app',
+        model: 'local/my-custom-model',
+        updatedAtMs: tMs,
+        running: false,
+        turnCount: 1,
+        totals: { input: 500, cached: 0, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: 600, cachePct: 0 },
+        latestTurn: null,
+        turns: [
+          { startedAtMs: tMs - 1000, endedAtMs: tMs, model: 'local/my-custom-model', input: 500, cached: 0, cacheWrite: 0, output: 100, reasoning: 0, ttftMs: 50, tps: 40, live: false }
+        ],
+        hasTurnDetails: true
+      }
+    ]
+  })
+  const res = buildProjectsPayload(unpricedData, 'today', BASE_NOW)
+  assertStrictJsonValue(res, 'unpricedModels')
+  assert.equal(res.modelDistribution[0].costUsd, 0)
+  assert.equal(res.modelDistribution[0].costSharePct, 0)
+
+  const panelDir = path.resolve(import.meta.dirname, '..', 'panel')
+  for (const file of fs.readdirSync(panelDir)) {
+    const content = fs.readFileSync(path.join(panelDir, file), 'utf8')
+    assert.ok(!/缓存已省|缓存省|累计节省|替你省下/.test(content), `${file} 不得包含夸张的缓存节省文案`)
+  }
+})
+
+test('v2.1: accountId -> 短账号名解析、同前缀域名区分、连续 maskedLabel 与当前使用标记（零完整邮箱泄漏）', () => {
+  const mkMail = (u: string, d: string) => [u, d].join('@')
+  const aliases = parseAccountAliasesSetting(JSON.stringify({ 'id-3': '主力号' }))
+  const shortMap = buildAccountShortNameMap(
+    [
+      { id: 'id-1', email: mkMail('alice', 'gmail.com') },
+      { id: 'id-2', email: mkMail('alice', 'outlook.com') },
+      { id: 'id-3', email: mkMail('bob', 'gmail.com') }
+    ],
+    aliases
+  )
+  assert.equal(shortMap.get('id-1'), 'alice (gmail)')
+  assert.equal(shortMap.get('id-2'), 'alice (outlook)')
+  assert.equal(shortMap.get('id-3'), '主力号')
+  for (const v of shortMap.values()) {
+    assert.ok(!v.includes('@'), '短账号名严禁包含完整邮箱 @ 符号')
+  }
+
+  const t0 = Math.floor((BASE_NOW - 20 * 60_000) / 1000)
+  const resetAt = Math.floor((BASE_NOW + 3 * 3600_000) / 1000)
+  const accountMeta = {
+    displayNames: new Map<string, string>([
+      ['antigravity|id-1', shortMap.get('id-1')!],
+      ['antigravity|id-2', shortMap.get('id-2')!],
+      ['antigravity|id-3', shortMap.get('id-3')!]
+    ]),
+    currentAccountIds: new Map<string, string>([['antigravity', 'id-2']])
+  }
+  const parsed = parseQuotaSeries(
+    {
+      version: 1,
+      series: {
+        'local|antigravity|default|gemini-5h': { windowMinutes: 300, points: [[t0, 50, resetAt]] },
+        'local|antigravity|id-1|gemini-5h': { windowMinutes: 300, points: [[t0, 20, resetAt]] },
+        'local|antigravity|id-2|gemini-5h': { windowMinutes: 300, points: [[t0, 60, resetAt]] },
+        'local|antigravity|id-3|gemini-5h': { windowMinutes: 300, points: [[t0, 90, resetAt]] }
+      }
+    },
+    accountMeta
+  )
+  const res = buildQuotaPayload(makeBaseData({ quotaSeries: parsed }), BASE_NOW)
+  assertStrictJsonValue(res, 'quotaWithAccountNames')
+  assert.equal(res.groups.length, 3)
+  // Contiguous 1-based maskedLabel (no skip to 2/3/4!)
+  assert.deepEqual(
+    res.groups.map((g) => g.maskedLabel),
+    ['反重力 1', '反重力 2', '反重力 3']
+  )
+  const cur = res.groups.find((g) => g.isCurrentAccount)!
+  assert.equal(cur.displayName, 'alice (outlook)')
+  assert.ok(!JSON.stringify(res).includes('@'))
+})
+
+test('v2.1: all 历史范围包含超过 30 天记录且趋势自动归并 <= 24 柱、严格纯 JSON', () => {
+  const recentMs = BASE_NOW - 2 * 86_400_000
+  const oldMs = BASE_NOW - 90 * 86_400_000
+  const data = makeBaseData({
+    sessions: [
+      {
+        key: 'antigravity:recent',
+        source: 'antigravity',
+        sessionId: 'antigravity:hrecent',
+        title: '近期会话',
+        projectKey: 'proj:alpha',
+        projectName: 'alpha-app',
+        model: 'gemini-4-neon',
+        updatedAtMs: recentMs,
+        running: false,
+        turnCount: 1,
+        totals: { input: 100, cached: 400, cacheWrite: 0, output: 50, reasoning: 0, totalTokens: 550, cachePct: 73 },
+        latestTurn: null,
+        turns: [
+          { startedAtMs: recentMs - 1000, endedAtMs: recentMs, model: 'gemini-4-neon', input: 100, cached: 400, cacheWrite: 0, output: 50, reasoning: 0, ttftMs: 50, tps: 60, live: false }
+        ],
+        hasTurnDetails: true
+      },
+      {
+        key: 'codex:old',
+        source: 'codex',
+        sessionId: 'codex:hold',
+        title: '90天前历史会话',
+        projectKey: 'proj:legacy',
+        projectName: 'legacy-app',
+        model: 'gpt-6.3-astra',
+        updatedAtMs: oldMs,
+        running: false,
+        turnCount: 1,
+        totals: { input: 200, cached: 800, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: 1100, cachePct: 73 },
+        latestTurn: null,
+        turns: [
+          { startedAtMs: oldMs - 1000, endedAtMs: oldMs, model: 'gpt-6.3-astra', input: 200, cached: 800, cacheWrite: 0, output: 100, reasoning: 0, ttftMs: 80, tps: 50, live: false }
+        ],
+        hasTurnDetails: true
+      }
+    ]
+  })
+
+  const d30 = buildProjectsPayload(data, '30d', BASE_NOW)
+  const dAll = buildProjectsPayload(data, 'all', BASE_NOW)
+  assertStrictJsonValue(dAll, 'projectsAll')
+  assert.equal(d30.kpi.totalTokens, 550)
+  assert.equal(d30.kpi.activeProjects, 1)
+  assert.equal(dAll.kpi.totalTokens, 1650)
+  assert.equal(dAll.kpi.activeProjects, 2)
+  assert.equal(dAll.rangeLabel, '历史总')
+
+  const detailAll = buildProjectDetailPayload(data, 'proj:legacy', 'all', BASE_NOW)
+  assertStrictJsonValue(detailAll, 'detailAll')
+  assert.equal(detailAll.totalTokens, 1100)
+  assert.equal(detailAll.sessions.length, 1)
+
+  const trendAll = buildAllTimeTrendSeries(data, BASE_NOW)
+  assertStrictJsonValue(trendAll, 'trendAll')
+  assert.ok(trendAll.length >= 2 && trendAll.length <= 24)
+  assert.equal(trendAll.reduce((s, p) => s + p.totalTokens, 0), 1650)
+})
+
+test('v2.1: cacheTtlSec 默认 300 与边界钳位、lastActivityMs 准确输出且严格纯 JSON', () => {
+  assert.equal(clampCacheTtlSec(undefined), 300)
+  assert.equal(clampCacheTtlSec(0), 60)
+  assert.equal(clampCacheTtlSec(-5), 60)
+  assert.equal(clampCacheTtlSec(10), 600)
+  assert.equal(clampCacheTtlSec(999), 3600)
+
+  const latestEnd = BASE_NOW - 45_000
+  const data = makeBaseData({
+    sessions: [
+      {
+        key: 'antigravity:ttl1',
+        source: 'antigravity',
+        sessionId: 'antigravity:httl1',
+        title: '保鲜测试会话',
+        projectKey: 'proj:alpha',
+        projectName: 'alpha-app',
+        model: 'gemini-4-neon',
+        updatedAtMs: BASE_NOW - 120_000,
+        running: true,
+        turnCount: 2,
+        totals: { input: 100, cached: 900, cacheWrite: 0, output: 20, reasoning: 0, totalTokens: 1020, cachePct: 90 },
+        latestTurn: {
+          startedAtMs: BASE_NOW - 55_000,
+          endedAtMs: latestEnd,
+          model: 'gemini-4-neon',
+          input: 50,
+          cached: 450,
+          cacheWrite: 0,
+          output: 10,
+          reasoning: 0,
+          ttftMs: 100,
+          tps: 70,
+          live: false
+        },
+        turns: [],
+        hasTurnDetails: false
+      }
+    ]
+  })
+  const dash = buildDashboardPayload(data, 'today', null, BASE_NOW, null, 8)
+  assertStrictJsonValue(dash, 'dashWithTtl')
+  assert.equal(dash.cacheTtlSec, 480)
+  assert.equal(dash.sessions[0].lastActivityMs, latestEnd)
 })
 
 test('开源隐私防泄漏硬扫描：全仓通用敏感特征零命中（邮箱/盘符路径/用户目录/令牌/API Key/私钥）', () => {
